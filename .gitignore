@@ -1,22 +1,31 @@
-# Data & Large Output Files
-*.sav
-*.dta
+# ---- Generated outputs ----
+results/
+!results/README.md          # optional: keep a note about what lives here
+*.csv
 *.xlsx
-*.rds
-*.RData
-*.Rhistory
-.Rproj.user
+*.xls
+*.parquet
 
-# OS generated files
+# ---- Office lock files ----
+.~lock.*#
+~$*
+
+# ---- Logs ----
+*.log
+debug_out.txt
+install_log.txt
+
+# ---- Python / R envs ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.Rhistory
+.RData
+.Rproj.user/
+
+# ---- OS / editor ----
 .DS_Store
 Thumbs.db
-ehthumbs.db
-
-# Temporary files
-*.tmp
-*.temp
-
-# IDE files
 .vscode/
 .idea/
-*.Rproj
