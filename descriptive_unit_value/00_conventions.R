@@ -1,9 +1,32 @@
 # 00_conventions.R
-# Shared conventions for the descriptive unit-value analysis (D0-D4).
+# Shared conventions for the descriptive unit-value analysis (D0-D12).
 # Source this at the top of every D-script: source("00_conventions.R")
 
 # ---- Paths -------------------------------------------------------------------
-RESULTS_DIR <- if (dir.exists("../results")) "../results" else if (dir.exists("../../results")) "../../results" else "../../results"
+# RESULTS_DIR is normally supplied by code/cleaning/00_config.R (absolute path).
+# Fallback: walk up from the current directory to the folder that holds code/results.
+if (!exists("RESULTS_DIR", inherits = TRUE)) {
+  .resolve_results_dir <- function(start = getwd()) {
+    d <- normalizePath(start, winslash = "/", mustWork = FALSE)
+    repeat {
+      if (dir.exists(file.path(d, "code", "results"))) {
+        return(file.path(d, "code", "results"))
+      }
+      if (basename(d) == "code" && dir.exists(file.path(d, "results"))) {
+        return(file.path(d, "results"))
+      }
+      parent <- dirname(d)
+      if (identical(parent, d)) break
+      d <- parent
+    }
+    if (dir.exists(file.path(start, "..", "results"))) {
+      return(normalizePath(file.path(start, "..", "results"),
+                           winslash = "/", mustWork = FALSE))
+    }
+    "results"
+  }
+  RESULTS_DIR <- .resolve_results_dir()
+}
 dir.create(RESULTS_DIR, showWarnings = FALSE, recursive = TRUE)
 
 # ---- Load analytic dataset ---------------------------------------------------
@@ -67,66 +90,88 @@ unit_value_gap <- function(x_m, w_m, x_g, w_g) {
 # Report every cell; flag n < 30; never silently drop.
 adequate_cell <- function(n, threshold = 30) n >= threshold
 
-# ---- Crop unit construction --------------------------------------------------
-# crop_unit = named crop. Wheat and Paddy/rice are fixed; the remaining 10 are
-# selected by unweighted transaction count (see d0_crop_selection.R).
-# This function assumes df has crop_code. It does NOT filter; selection happens
-# in d0 and the chosen codes are stored in SELECTED_CROPS (global).
-build_crop_unit <- function(df, selected_codes) {
-  df %>%
-    mutate(
-      crop_unit = case_when(
-        crop_code == "0106" ~ "Wheat",
-        crop_code == "0101" ~ "Paddy/rice",
-        crop_code %in% selected_codes ~ crop_code,   # placeholder, relabelled below
-        TRUE ~ NA_character_
-      )
-    )
+# ---- Household weight --------------------------------------------------------
+# hh_weight is the Block 4 household multiplier and is constant within panel_id.
+# One household has hh_weight == 0, so fall back to the transaction weight.
+hh_weight_eff <- function(hh_weight, weight) {
+  dplyr::if_else(!is.na(hh_weight) & hh_weight > 0, hh_weight, weight)
 }
 
 # ---- Caste factor (consistent ordering) -------------------------------------
 caste_levels <- c("General", "OBC", "SC", "ST")
 
-# ---- Top-10 crop selection ---------------------------------------------------
-# Returns a data.frame of the 10 selected crop codes with rank, n, share, states.
-# Rule: rank non-wheat/paddy crop codes by unweighted transaction count;
-# require n >= 100 and >= 2 channels with >= 30 obs; substitute next-ranked.
-select_top_crops <- function(df, n_select = 10, min_n = 100, min_channels = 2, chan_min = 30) {
-  counts <- df %>%
-    filter(!crop_code %in% c("0101", "0106")) %>%
-    group_by(crop_code) %>%
-    summarise(
-      n_trans  = n(),
-      n_chan_ok = sum(table(channel_6cat) >= chan_min),
-      .groups = "drop"
-    ) %>%
-    filter(n_trans >= min_n) %>%
-    arrange(desc(n_trans))
+# ---- Paddy / Wheat constants -------------------------------------------------
+PADDY_CODE <- "0101"
+WHEAT_CODE <- "0106"
+CROP_LABELS <- c("0101" = "Paddy/rice", "0106" = "Wheat")
+crop_label <- function(code) unname(CROP_LABELS[as.character(code)])
 
-  selected <- counts %>%
-    filter(n_chan_ok >= min_channels) %>%
-    slice_head(n = n_select)
+# ---- 3-way channel grouping (distinct from channel_3cat) ---------------------
+# Local market = local trader (01) + input dealer (03)
+# Formal market = APMC mandi (02) + private processor (07) + contract sponsor (08)
+# Institutional = cooperative (04) + government agency (05) + FPO (06)
+# Code 09 (Others) -> NA (excluded; reported as footnote)
+#
+# agency_code is numeric in df_final, but coerce defensively so a character
+# code such as "01" cannot silently return NA for every row.
+channel_grp3 <- function(agency_code) {
+  a <- suppressWarnings(as.numeric(as.character(agency_code)))
+  dplyr::case_when(
+    a %in% c(1, 3) ~ "Local market",
+    a %in% c(2, 7, 8) ~ "Formal market",
+    a %in% c(4, 5, 6) ~ "Institutional",
+    TRUE ~ NA_character_
+  )
+}
+CHANNEL_GRP3_LEVELS <- c("Local market", "Formal market", "Institutional")
 
-  # Attach state profile
-  selected <- selected %>%
-    left_join(
-      df %>%
-        filter(crop_code %in% selected$crop_code) %>%
-        group_by(crop_code) %>%
-        summarise(
-          top_state = names(sort(table(state), decreasing = TRUE))[1],
-          n_states  = n_distinct(state),
-          .groups = "drop"
-        ),
-      by = "crop_code"
-    ) %>%
-    mutate(
-      rank   = row_number(),
-      share  = round(100 * n_trans / nrow(df), 2)
-    ) %>%
-    select(rank, crop_code, n_trans, share, n_chan_ok, top_state, n_states)
+AGENCY_LABELS <- c(
+  "1" = "Local trader", "2" = "APMC mandi", "3" = "Input dealer",
+  "4" = "Cooperative", "5" = "Government agency", "6" = "FPO",
+  "7" = "Private processor", "8" = "Contract sponsor", "9" = "Other / unclassified"
+)
 
-  selected
+# ---- Social-group roles for the SC-primary analysis --------------------------
+# The group structure is fixed for this phase:
+#   General = reference, OBC = second comparison, SC = primary, ST = contrast.
+role_of <- function(caste) {
+  dplyr::case_when(
+    caste == "General" ~ "reference",
+    caste == "OBC"     ~ "second",
+    caste == "SC"      ~ "primary",
+    caste == "ST"      ~ "contrast",
+    TRUE               ~ NA_character_
+  )
+}
+contrast_label <- function(caste) {
+  dplyr::case_when(
+    caste == "SC"  ~ "SC vs General (primary)",
+    caste == "ST"  ~ "ST vs General (contrast)",
+    caste == "OBC" ~ "OBC vs General (second)",
+    TRUE           ~ NA_character_
+  )
+}
+
+# ---- Survey design helpers (stratified two-stage design) --------------------
+# Stratum = state x stratum x sub-stratum, exactly as in d6. One design per crop;
+# domains are always taken with subset(), never by rebuilding svydesign().
+strat_id_of <- function(df) {
+  as.integer(factor(paste(df$state, df$stratum, df$substratumno, sep = "_")))
+}
+svy_design <- function(d, weights = ~weight) {
+  d$strat_id <- strat_id_of(d)
+  survey::svydesign(ids = ~fsu_id, strata = ~strat_id, weights = weights,
+                    data = d, nest = TRUE)
+}
+# Domain cell degrees of freedom: PSUs minus strata inside the domain.
+domain_df <- function(d, ...) {
+  if (!"strat_id" %in% names(d)) d$strat_id <- strat_id_of(d)
+  d %>%
+    dplyr::group_by(...) %>%
+    dplyr::summarise(n_fsu = dplyr::n_distinct(fsu_id),
+                     n_str = dplyr::n_distinct(strat_id),
+                     .groups = "drop") %>%
+    dplyr::mutate(df_cell = pmax(n_fsu - n_str, 1L))
 }
 
 cat("[00_conventions] Loaded. RESULTS_DIR =", RESULTS_DIR, "\n")
