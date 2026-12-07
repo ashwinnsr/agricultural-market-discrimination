@@ -9,7 +9,7 @@
 #   d8_lot_gradient.csv        crop x channel x lot quintile x caste
 #   d8_lot_gradient_slope.csv  crop x channel x caste slope of log price on log lot
 #   d8_gap_by_state.csv        crop x channel x state x contrast
-#   d8_gap_by_land.csv         crop x channel x land class x contrast
+#   d8_gap_by_land.csv         crop x channel x land class x contrast (+ design-based CI)
 source("00_conventions.R", echo = FALSE)
 suppressPackageStartupMessages({library(survey); library(fixest)})
 options(survey.lonely.psu = "adjust", survey.adjust.domain.lonely = TRUE)
@@ -165,6 +165,55 @@ land_rows <- sel %>%
   mutate(contrast = contrast_label(caste_cat), role = role_of(caste_cat),
          flag_n30 = pmin(n_caste, n_general) < 30,
          flag_fsu30 = pmin(n_fsu_caste, n_fsu_general) < 30)
+
+# Design-based intervals for the land-class gaps. Point estimates are the
+# weighted mean ratios above; the interval comes from a domain svyglm of the
+# price level on a caste indicator, with the ratio's variance from the delta
+# method. Domains are taken by subsetting the full crop design.
+des_by_crop <- lapply(split(sel, sel$crop_unit), function(d) svy_design(d))
+
+land_gap_ci <- function(cr, ch, lc) {
+  dom <- tryCatch(subset(des_by_crop[[cr]], channel_grp3 == ch & land_class == lc),
+                  error = function(e) NULL)
+  if (is.null(dom)) return(tibble())
+  d <- dom$variables
+  rows <- list()
+  for (ca in setdiff(caste_levels, "General")) {
+    if (sum(d$caste_cat == "General") < 10 || sum(d$caste_cat == ca) < 10) next
+    # Two-group domain: intercept is the General mean, slope is caste minus General.
+    dom2 <- tryCatch(subset(dom, caste_cat %in% c("General", ca)),
+                     error = function(e) NULL)
+    if (is.null(dom2)) next
+    dom2$variables$caste_cat <- droplevels(factor(dom2$variables$caste_cat,
+                                                  levels = c("General", ca)))
+    m <- tryCatch(svyglm(unit_price ~ caste_cat, design = dom2),
+                  error = function(e) NULL)
+    if (is.null(m)) next
+    co <- coef(m)
+    if (length(co) < 2 || anyNA(co)) next
+    a <- unname(co[2]); b <- unname(co[1]); V <- vcov(m)
+    g <- 100 * a / b
+    se <- (100 / b) * sqrt(V[2, 2] + (a / b)^2 * V[1, 1] - 2 * (a / b) * V[1, 2])
+    df_g <- max(1L, degf(dom2))
+    tq <- qt(0.975, df_g)
+    rows[[ca]] <- tibble(
+      crop_unit = cr, channel_grp3 = ch, land_class = lc, caste_cat = ca,
+      se_pct = se, ci_l = g - tq * se, ci_u = g + tq * se,
+      p_value = 2 * pt(-abs(g / se), df_g), df_gap = df_g)
+  }
+  bind_rows(rows)
+}
+
+land_keys <- land_rows %>% distinct(crop_unit, channel_grp3, land_class)
+land_ci_rows <- bind_rows(lapply(seq_len(nrow(land_keys)), function(i) {
+  land_gap_ci(land_keys$crop_unit[i], land_keys$channel_grp3[i], land_keys$land_class[i])
+}))
+
+land_rows <- land_rows %>%
+  left_join(land_ci_rows, by = c("crop_unit", "channel_grp3", "land_class", "caste_cat")) %>%
+  mutate(flag_df30 = !is.na(df_gap) & df_gap < 30,
+         fragile = flag_n30 | flag_fsu30 | flag_df30)
+
 write.csv(land_rows, file.path(RESULTS_DIR, "d8_gap_by_land.csv"), row.names = FALSE)
 cat(sprintf("[OK] d8_gap_by_state.csv (%d rows), d8_gap_by_land.csv (%d rows)\n",
             nrow(state_rows), nrow(land_rows)))
